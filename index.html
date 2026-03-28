@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <title>NEURAL_GABBER_ULTIMATE_V2</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; font-family: 'Courier New', monospace; color: #00ff41; }
+        .grid-ui { display: flex; flex-direction: column; width: 100vw; height: 100vh; gap: 10px; background: #0a0a0a; align-items: center; justify-content: center; }
+        #mon-raw { position: relative; width: 35vh; height: 35vh; background: #000; border: 1px solid #333; overflow: hidden; }
+        #mon-vis { position: relative; width: 95vw; height: 55vh; background: #000; border: 1px solid #333; overflow: hidden; }
+        canvas { width: 100%; height: 100%; display: block; }
+        #c-vis { filter: contrast(2.5) brightness(1.2); }
+        #boot { position: fixed; inset: 0; z-index: 9999; background: #000; display: flex; justify-content: center; align-items: center; }
+        #start-init { padding: 30px 60px; background: #ff0000; color: #fff; border: none; font-size: 18px; font-weight: 900; cursor: pointer; letter-spacing: 5px; box-shadow: 0 0 30px #ff0000; }
+        #rec-ui { position: fixed; top: 20px; right: 20px; display: none; gap: 10px; z-index: 1000; }
+        .rec-btn { padding: 10px 20px; border: 2px solid #ff0000; background: #000; color: #ff0000; cursor: pointer; font-weight: 900; }
+        .label { position: absolute; top: 5px; left: 5px; background: rgba(0,0,0,0.8); padding: 2px 8px; font-size: 10px; color: #0f4; border: 1px solid #333; z-index: 100; pointer-events: none; }
+    </style>
+</head>
+<body>
+
+<div id="boot"><button id="start-init">RESTORE_ALL_SYSTEMS</button></div>
+<div id="rec-ui">
+    <button id="rec-start" class="rec-btn">START_REC</button>
+    <button id="rec-stop" class="rec-btn" style="display:none">STOP_SAVE</button>
+</div>
+
+<div class="grid-ui">
+    <div id="mon-raw"><div class="label">RAW_INPUT [JOINTS_ON]</div><canvas id="c-cam"></canvas></div>
+    <div id="mon-vis"><div class="label">MOTION_GRID [TEXT_FRAGMENT_ON]</div><canvas id="c-vis"></canvas></div>
+</div>
+
+<video id="v" style="display:none" playsinline></video>
+
+<script>
+const btnInit = document.getElementById('start-init'), cCam = document.getElementById('c-cam'), cVis = document.getElementById('c-vis');
+const ctxCam = cCam.getContext('2d'), ctxVis = cVis.getContext('2d');
+let audioCtx, carrier, modulator, modGain, filter, mainGain, synthDist, dOsc, dGain, dFilter;
+let isStarted = false, kickActive = false, leftClenched = false, rightClenched = false, beatFlash = 0;
+let pointsData = [], patternChaos = 0, glitchness = 0;
+let recRaw, recVis, chunksRaw = [], chunksVis = [];
+const S = 512, VW = 1280, VH = 720;
+
+function makeDist(amount) {
+    let n = 44100, curve = new Float32Array(n);
+    for (let i = 0 ; i < n; ++i ) { let x = i * 2 / n - 1; curve[i] = (3 + amount) * x * 20 * (Math.PI / 180) / (Math.PI + amount * Math.abs(x)); }
+    return curve;
+}
+
+function initAudio() {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    carrier = audioCtx.createOscillator(); modulator = audioCtx.createOscillator();
+    modGain = audioCtx.createGain(); filter = audioCtx.createBiquadFilter();
+    mainGain = audioCtx.createGain(); synthDist = audioCtx.createWaveShaper();
+    carrier.type = 'sawtooth'; modulator.type = 'square'; filter.type = 'lowpass';
+    synthDist.curve = makeDist(3500); mainGain.gain.value = 0;
+    modulator.connect(modGain); modGain.connect(carrier.frequency);
+    carrier.connect(synthDist); synthDist.connect(filter); filter.connect(mainGain);
+    mainGain.connect(audioCtx.destination);
+    carrier.start(); modulator.start();
+    dOsc = audioCtx.createOscillator(); dGain = audioCtx.createGain(); dFilter = audioCtx.createBiquadFilter();
+    dOsc.type = 'sawtooth'; dOsc.frequency.value = 52; dFilter.type = 'lowpass'; dFilter.frequency.value = 130;
+    dGain.gain.value = 0; dOsc.connect(dFilter); dFilter.connect(dGain); dGain.connect(audioCtx.destination);
+    dOsc.start(); loopKick(); isStarted = true;
+}
+
+function loopKick() {
+    let tick = () => {
+        if(kickActive && isStarted) {
+            let skip = leftClenched && Math.random() > (0.92 - patternChaos * 0.4);
+            if(!skip) {
+                const osc = audioCtx.createOscillator(); const g = audioCtx.createGain();
+                osc.frequency.setValueAtTime(500, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(25, audioCtx.currentTime + 0.15);
+                g.gain.setValueAtTime(3.5, audioCtx.currentTime);
+                g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.22);
+                osc.connect(audioCtx.destination); g.connect(audioCtx.destination);
+                osc.start(); osc.stop(audioCtx.currentTime + 0.22);
+                beatFlash = 1.0; 
+            }
+            setTimeout(tick, leftClenched ? (100 * (0.5 + Math.random() * patternChaos * 2.5)) : 100);
+        } else { setTimeout(tick, 100); }
+    };
+    tick();
+}
+
+function onResults(res) {
+    cCam.width = cCam.height = S;
+    ctxCam.save(); ctxCam.translate(S, 0); ctxCam.scale(-1, 1);
+    const v = res.image; const min = Math.min(v.width, v.height);
+    const sx = (v.width - min)/2, sy = (v.height - min)/2;
+    ctxCam.drawImage(v, sx, sy, min, min, 0, 0, S, S);
+
+    if (!res.multiHandLandmarks || res.multiHandLandmarks.length === 0) {
+        pointsData = []; kickActive = false; rightClenched = false; leftClenched = false;
+        if(isStarted) mainGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.1);
+        ctxCam.restore(); return; 
+    }
+
+    let tempPoints = [];
+    res.multiHandLandmarks.forEach((marks, idx) => {
+        const isR = res.multiHandedness[idx].label === 'Left'; 
+        let folds = [4,8,12,16,20].map(p => {
+            let d1 = Math.sqrt(Math.pow(marks[p-2].x-marks[0].x,2)+Math.pow(marks[p-2].y-marks[0].y,2));
+            let d2 = Math.sqrt(Math.pow(marks[p].x-marks[0].x,2)+Math.pow(marks[p].y-marks[0].y,2));
+            return d2 < d1 ? 1 : 0;
+        });
+        let fCount = folds.reduce((a,b)=>a+b,0);
+        
+        // --- RESTORE SKELETON ---
+        ctxCam.strokeStyle = isR ? "#0f4" : "#f00"; ctxCam.lineWidth = 3;
+        const connections = [[0,1,2,3,4],[0,5,6,7,8],[5,9,13,17],[9,10,11,12],[13,14,15,16],[17,18,19,20],[0,17]];
+        connections.forEach(c => {
+            ctxCam.beginPath();
+            c.forEach((p, i) => {
+                let px=(marks[p].x*v.width-sx)/min*S, py=(marks[p].y*v.height-sy)/min*S;
+                if(i===0) ctxCam.moveTo(px, py); else ctxCam.lineTo(px, py);
+                tempPoints.push({x: px/S, y: py/S});
+            }); ctxCam.stroke();
+        });
+
+        // --- RESTORE JOINTS (TITIK PUTIH) ---
+        marks.forEach(m => {
+            let px=(m.x*v.width-sx)/min*S, py=(m.y*v.height-sy)/min*S;
+            ctxCam.fillStyle = "#fff"; ctxCam.beginPath(); ctxCam.arc(px, py, 5, 0, Math.PI*2); ctxCam.fill();
+        });
+
+        if(isR) {
+            rightClenched = fCount >= 4;
+            glitchness = rightClenched ? 1.0 : marks[9].y * 0.3;
+            let bFreq = (1-marks[9].x)*1600 + 80;
+            if(rightClenched) {
+                carrier.frequency.setTargetAtTime(bFreq*0.4, audioCtx.currentTime, 0.05);
+                filter.frequency.setTargetAtTime(8000, audioCtx.currentTime, 0.05);
+            } else {
+                carrier.frequency.setTargetAtTime(bFreq * (folds[0]?2:1), audioCtx.currentTime, 0.05);
+                filter.frequency.setTargetAtTime(folds[1]?450:15000, audioCtx.currentTime, 0.05);
+                filter.Q.setTargetAtTime(folds[2]?40:2, audioCtx.currentTime, 0.05);
+                modulator.frequency.setTargetAtTime(folds[3]?900:50, audioCtx.currentTime, 0.05);
+                modGain.gain.setTargetAtTime(folds[4]?16000:1500, audioCtx.currentTime, 0.05);
+            }
+            mainGain.gain.setTargetAtTime(0.3, audioCtx.currentTime, 0.05);
+        } else {
+            kickActive = folds[1] && folds[2];
+            leftClenched = fCount >= 4; patternChaos = (1-marks[9].y);
+        }
+    });
+    pointsData = tempPoints;
+    ctxCam.restore();
+}
+
+function drawVisi() {
+    cVis.width = VW; cVis.height = VH;
+    ctxVis.fillStyle = 'black'; ctxVis.fillRect(0,0,VW,VH);
+    if(beatFlash > 0.1) {
+        ctxVis.fillStyle = `rgba(255, 0, 0, ${beatFlash * 0.6})`;
+        ctxVis.fillRect(0,0,VW,VH);
+    }
+    let time = Date.now()*0.005;
+    let chaos = (rightClenched || leftClenched) ? 1.0 : glitchness;
+    
+    if(pointsData.length > 0) {
+        ctxVis.lineWidth = 1.2;
+        for(let y=0; y<VH; y+=25) {
+            let passes = (rightClenched || leftClenched) ? 4 : 1;
+            for(let p=0; p<passes; p++) {
+                ctxVis.beginPath();
+                let vibrate = (Math.random()-0.5) * (chaos * 40 * (p/passes));
+                let scanShift = (Math.random()-0.5) * (chaos * 60);
+                for(let x=0; x<VW; x+=18) {
+                    let ox=0, oy=0;
+                    pointsData.forEach(pt => {
+                        let dx=x-pt.x*VW, dy=y-pt.y*VH, d=Math.sqrt(dx*dx+dy*dy);
+                        if(d < 180){ let f = Math.exp(-d/50)*110; ox+=(dx/d)*f; oy+=(dy/d)*f; }
+                    });
+                    let fragY = Math.sin(x*0.02 + time + p)* (20 + glitchness*35);
+                    ctxVis.lineTo(x + ox + scanShift + vibrate, y + oy + fragY + (p*3*chaos));
+                }
+                ctxVis.strokeStyle = p > 0 ? `rgba(0, 255, 65, ${0.8/p})` : "#00ff41";
+                if(Math.random() < 0.1 * chaos) ctxVis.strokeStyle = Math.random() < 0.5 ? "#f00" : "#0ff";
+                ctxVis.stroke();
+            }
+        }
+        // --- RESTORE GLITCH TEXT ---
+        if(Math.random() > 0.95 || (rightClenched || leftClenched)) {
+            const txts = ["GABBER_V2", "NEURAL_LINK", "SHARP_FRAG", "CHAOS_LOAD", "ULTRAGRID"];
+            ctxVis.font = `900 ${rightClenched?35:15}px Courier New`;
+            ctxVis.fillStyle = Math.random()<0.3?"#f00":"#0f4";
+            ctxVis.fillText(txts[Math.floor(Math.random()*txts.length)], Math.random()*VW*0.8, Math.random()*VH*0.8);
+        }
+    } else {
+        ctxVis.strokeStyle = "rgba(0, 255, 65, 0.1)";
+        for(let i=0; i<VH; i+=45){ ctxVis.beginPath(); ctxVis.moveTo(0, i); ctxVis.lineTo(VW, i); ctxVis.stroke(); }
+    }
+    beatFlash *= 0.88;
+    requestAnimationFrame(drawVisi);
+}
+
+const hands = new Hands({locateFile:(f)=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+hands.setOptions({maxNumHands:2, modelComplexity:1, minDetectionConfidence:0.8});
+hands.onResults(onResults);
+const camera = new Camera(document.getElementById('v'), {onFrame:async()=>{await hands.send({image:document.getElementById('v')})}, width:640, height:480});
+btnInit.onclick = () => { initAudio(); camera.start(); drawVisi(); document.getElementById('boot').style.display='none'; document.getElementById('rec-ui').style.display='flex'; recRaw = new MediaRecorder(cCam.captureStream(30)); recVis = new MediaRecorder(cVis.captureStream(30)); recRaw.ondataavailable = e => chunksRaw.push(e.data); recVis.ondataavailable = e => chunksVis.push(e.data); };
+document.getElementById('rec-start').onclick = (e) => { chunksRaw=[]; chunksVis=[]; recRaw.start(); recVis.start(); e.target.style.display='none'; document.getElementById('rec-stop').style.display='block'; };
+document.getElementById('rec-stop').onclick = (e) => { recRaw.stop(); recVis.stop(); e.target.style.display='none'; document.getElementById('rec-start').style.display='block'; setTimeout(()=>{ [{c:chunksRaw, n:'RAW_SQUARE'}, {c:chunksVis, n:'MOTION_ULTIMATE'}].forEach(o => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(o.c)); a.download = `${o.n}_${Date.now()}.webm`; a.click(); }); }, 1000); };
+</script>
+</body>
+</html>
